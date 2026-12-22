@@ -1,0 +1,89 @@
+namespace provider
+
+// A scripted server: no network. Commands are tagged A1, A2, … in the order they are queued.
+fn read_test_session() -> ImapSession fails { ProviderError } {
+    let s = ImapSession.new(ImapLimits {}, true)
+    s.receive(b"* PREAUTH ready\r\n")?
+    s
+}
+
+fn read_test_flow(chunk: u64) -> ImapRead {
+    let f = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 14 }, 7, 1000)
+    f.set_chunk(chunk)
+    f
+}
+
+/// Open the mailbox and leave the first body fetch (A2) waiting for its answer.
+fn read_test_open(mut s: ImapSession, mut f: ImapRead) fails { ProviderError } {
+    let _ = f.step(mut s)?
+    s.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 14] ok\r\nA1 OK [READ-ONLY] done\r\n")?
+    let _ = f.step(mut s)?
+}
+
+/// Whether reading fails once the server has answered the first body fetch with `reply`.
+fn read_test_fails(chunk: u64, reply: str) -> bool {
+    try {
+        let s = read_test_session()?
+        let f = read_test_flow(chunk)
+        read_test_open(mut s, mut f)?
+        s.receive(reply)?
+        let _ = f.step(mut s)?
+        false
+    } catch { _ => true }
+}
+
+fn read_test_whole(size: str) -> Option<ImapRaw> {
+    try {
+        let s = read_test_session()?
+        let f = read_test_flow(100)
+        read_test_open(mut s, mut f)?
+        s.receive("* 1 FETCH (UID 7 FLAGS (\\Seen) RFC822.SIZE ${size} BODY[]<0> {5}\r\nhello)\r\nA2 OK done\r\n")?
+        f.step(mut s)?
+    } catch { _ => .None }
+}
+
+test "a message is read whole when the server overstates, understates or states its size" {
+    for size in ["900", "2", "5"] {
+        let .Some(raw) = read_test_whole(size) else { assert false; return }
+        assert raw.bytes == b"hello"
+        assert !raw.unread
+    }
+}
+
+test "a chunked message with a wrong size ends at the short, empty or NIL chunk" {
+    let tails: Vec<(str, u64)> = [("BODY[]<5> {2}\r\n!!", 7), ("BODY[]<5> {0}\r\n", 5), ("BODY[]<5> NIL", 5)]
+    for (tail, total) in tails {
+        let got: Option<ImapRaw> = try {
+            let s = read_test_session()?
+            let f = read_test_flow(5)
+            read_test_open(mut s, mut f)?
+            s.receive("* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 900 BODY[]<0> {5}\r\nhello)\r\nA2 OK done\r\n")?
+            if f.step(mut s)? is .Some(_) { fail ProviderError.Protocol }
+            s.receive("* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 900 ${tail})\r\nA3 OK done\r\n")?
+            f.step(mut s)?
+        } catch { _ => .None }
+        let .Some(raw) = got else { assert false; return }
+        assert raw.bytes.len() == total
+    }
+}
+
+test "a connection lost inside a message never yields a shortened message" {
+    let outcome = try {
+        let s = read_test_session()?
+        let f = read_test_flow(100)
+        read_test_open(mut s, mut f)?
+        s.receive(b"* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 900 BODY[]<0> {50}\r\nhello")?
+        let early = f.step(mut s)? is .Some(_)
+        s.transport_closed()
+        let late = f.step(mut s)? is .Some(_)
+        if early || late { "message" } else { "waiting" }
+    } catch { _ => "failed" }
+    assert outcome == "failed"
+}
+
+test "an unusable first answer or an oversized message is still refused" {
+    assert read_test_fails(100, "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 900 BODY[]<0> NIL)\r\nA2 OK done\r\n")
+    assert read_test_fails(100, "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 900)\r\nA2 OK done\r\n")
+    assert read_test_fails(100, "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 5000 BODY[]<0> {5}\r\nhello)\r\nA2 OK done\r\n")
+    assert read_test_fails(100, "* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 5 BODY[]<0> {5}\r\nhello)\r\nA2 NO failed\r\n")
+}

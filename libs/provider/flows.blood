@@ -534,7 +534,8 @@ pub struct ImapRaw {
     starred: bool = false
     /// INTERNALDATE in milliseconds since 1970, when the server sent one that reads.
     internal_ms: Option<i64> = .None
-    /// RFC822.SIZE as the server states it.
+    /// RFC822.SIZE as the server states it. Exchange reports it wrong for ordinary mail, so it
+    /// never decides whether the bytes are complete.
     size: Option<u64> = .None
 }
 
@@ -616,26 +617,19 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
         // The message is there but no bytes came: past its end that is the end, at its start
         // the answer cannot be used.
         if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
-        if f.raw.size is .Some(size) && f.raw.bytes.len() != size {
-            fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
-        }
         return true
     }
     if f.raw.size is .Some(size) && size > f.max_bytes { fail .Limit }
-    let known_end: bool = match f.raw.size {
-        .Some(size) => f.raw.bytes.len() == size,
-        .None => false,
+    // NIL past the first chunk is the end. At the start only an empty message may answer it.
+    if !data_seen && offset == 0 && f.raw.size != .Some(0) {
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
-    if !data_seen && !known_end { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
     // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
     // from an unlabelled part.
     if ranged {
         if got == f.chunk { return false }
     } else if got == f.chunk {
         fail .Protocol
-    }
-    if f.raw.size is .Some(size) && f.raw.bytes.len() != size {
-        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
     true
 }
